@@ -1,3 +1,4 @@
+pub mod agent_summary;
 pub mod auth;
 pub mod catalog;
 pub mod client;
@@ -9243,6 +9244,28 @@ impl Provider for CursorProvider {
         let mut ctx = ctx;
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().to_string().replace('-', ""));
         let want_stream = body.stream;
+        if claude_agent_id(&ctx).is_some() && agent_summary::is_agent_summary_request(&body) {
+            let label = agent_summary::agent_summary_label(&body);
+            create_logger("cursor").info(
+                "agent_summary_local",
+                Some(serde_json::Map::from_iter([
+                    ("reqId".into(), serde_json::json!(&ctx.req_id)),
+                    (
+                        "sessionId".into(),
+                        serde_json::json!(ctx.session_id.as_deref()),
+                    ),
+                    ("agentId".into(), serde_json::json!(claude_agent_id(&ctx))),
+                    ("label".into(), serde_json::json!(&label)),
+                ])),
+            );
+            let wire_model = anthropic_wire_model(body.model.as_deref().unwrap_or("cursor"));
+            return agent_summary::agent_summary_response(
+                message_id,
+                wire_model,
+                label,
+                want_stream,
+            );
+        }
         let xai_compact = is_compact_request_with_helper(
             &body,
             ctx.client_request_id.as_deref(),
