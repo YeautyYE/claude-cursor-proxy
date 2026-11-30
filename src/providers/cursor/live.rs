@@ -12154,6 +12154,7 @@ async fn process_interaction_update(
                 // unless native execs are still collecting (mixed keep-alive).
                 return expose_collected_tools(pending, pending_shared, sink, replay).await;
             }
+            log_turn_ended_pending(pending);
             report_terminal_error(
                 sink,
                 terminal_error,
@@ -12480,6 +12481,40 @@ async fn report_terminal_error(
             }
         }
     }
+}
+
+fn log_turn_ended_pending(pending: &PendingExecState) {
+    let describe = |execs: &[PendingCursorExec]| {
+        execs
+            .iter()
+            .map(|exec| {
+                serde_json::json!({
+                    "id": exec.id,
+                    "execId": exec.exec_id,
+                    "toolUseId": exec.tool_use_id,
+                    "name": exec.claude_name,
+                    "kind": exec.kind.label(),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    crate::logging::create_logger("cursor").warn(
+        "turn_ended_pending_native",
+        Some(serde_json::Map::from_iter([
+            (
+                "awaiting".to_string(),
+                serde_json::json!(describe(&pending.awaiting)),
+            ),
+            (
+                "collecting".to_string(),
+                serde_json::json!(describe(&pending.collecting)),
+            ),
+            (
+                "emittedToolUses".to_string(),
+                serde_json::json!(pending.emitted_tool_use_ids.len()),
+            ),
+        ])),
+    );
 }
 
 fn store_terminal_error(terminal_error: &Arc<Mutex<Option<TerminalOutcome>>>, message: &str) {
