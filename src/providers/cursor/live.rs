@@ -3100,6 +3100,38 @@ impl LiveRunRegistry {
         }
     }
 
+    /// Cancel a Running occupant only while it is parked on exposed tool
+    /// calls, i.e. waiting for client tool_results. A run that is still
+    /// generating is left alone.
+    pub fn cancel_parked_only(session_id: &str, agent_id: Option<&str>) -> bool {
+        let key = live_run_key(session_id, agent_id);
+        let handle = {
+            let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_finished(&mut runs);
+            match runs.runs.get(&key) {
+                Some(LiveRunEntry::Running(handle))
+                    if !handle.is_completed() && !handle.pending_tools().is_empty() =>
+                {
+                    let handle = Arc::clone(handle);
+                    runs.remove_key(&key);
+                    Some(handle)
+                }
+                _ => None,
+            }
+        };
+        if let Some(handle) = handle {
+            mark_cancelled_operation(
+                &key,
+                &handle,
+                "Cursor live run parked on tool calls was cancelled; completion is ambiguous",
+            );
+            handle.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Cancel a Running occupant only. Starting and Ambiguous slots stay put so
     /// a Conflict retry cannot abort an in-flight `.send()` and start another Run.
     pub fn cancel_running_only(session_id: &str, agent_id: Option<&str>) -> bool {
@@ -11451,7 +11483,7 @@ async fn process_live_frame_impl(
         else {
             if let Ok(frames) = encode_control_throw(
                 exec.id,
-                format!("Tool {} is not advertised", native.claude_name),
+                native_tool_unavailable_message(&native.claude_name, allowed_tool_names),
             ) {
                 for frame in frames {
                     if !send_frame_or_fail(
@@ -11569,6 +11601,94 @@ fn expand_modern_pi_edit(
         expanded.push(part);
     }
     expanded
+}
+
+/// Serializes tests that mutate the process-global live run registry.
+#[cfg(test)]
+pub(crate) fn lock_live_registry_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Occupy `(session_id, agent_id)` with a Running handle whose driver never
+/// makes progress. With `parked_on_tool` it has an exposed Read exec, like a
+/// run waiting for a tool_result the client will never send; without it, it
+/// looks like a run that is still generating.
+#[cfg(test)]
+pub(crate) fn insert_live_run_for_test(
+    session_id: &str,
+    agent_id: Option<&str>,
+    run_id: &str,
+    fingerprint: u64,
+    parked_on_tool: bool,
+) -> Arc<CursorLiveRunHandle> {
+    let pending = if parked_on_tool {
+        vec![PendingCursorExec {
+            id: 1,
+            exec_id: Some("exec-1".into()),
+            tool_use_id: "toolu_parked".into(),
+            claude_name: "Read".into(),
+            claude_input: serde_json::json!({"file_path": "/parked.txt"}),
+            kind: super::exec_results::CursorExecKind::Read {
+                path: "/parked.txt".into(),
+                range_applied: false,
+            },
+        }]
+    } else {
+        Vec::new()
+    };
+    let (command_tx, command_rx) = mpsc::channel(1);
+    // A live driver keeps its command receiver open for the whole run.
+    std::mem::forget(command_rx);
+    let handle = Arc::new(CursorLiveRunHandle {
+        run_id: run_id.into(),
+        command_tx,
+        pending: Arc::new(Mutex::new(pending)),
+        terminal_error: Arc::new(Mutex::new(None)),
+        completed: Arc::new(AtomicBool::new(false)),
+        cancel_requested: Arc::new(AtomicBool::new(false)),
+        resume_in_flight: Arc::new(ResumeAdmission::default()),
+        request_fingerprint: Arc::new(AtomicU64::new(0)),
+        consumer_gone: Arc::new(AtomicBool::new(false)),
+    });
+    let mut reservation = LiveRunRegistry::reserve_run(session_id, agent_id).expect("reserve");
+    if fingerprint != 0 {
+        // Same durable dispatch as a real Run that reached Cursor.
+        let key = live_run_key(session_id, agent_id);
+        reservation.set_operation_fingerprint(fingerprint);
+        assert_eq!(
+            reservation.begin_durable_operation(),
+            super::operation_ledger::OperationAdmission::Allowed
+        );
+        assert!(
+            super::operation_ledger::mark_dispatched_if_owner(
+                &key,
+                fingerprint,
+                reservation.durable_owner_token(),
+            )
+            .unwrap()
+        );
+        handle.set_request_fingerprint(fingerprint);
+    }
+    reservation.insert(Arc::clone(&handle)).expect("insert");
+    handle
+}
+
+/// Error returned to Cursor when it calls a tool the client did not advertise.
+///
+/// Cursor feeds this text back to the model. A tool-less request (notably the
+/// compaction lane) gets an explicit plain-text instruction: a bare refusal
+/// leads some models to keep retrying tools and then answer with a report about
+/// broken tools, which Claude Code would keep as the compaction summary.
+fn native_tool_unavailable_message(tool: &str, allowed: Option<&BTreeSet<String>>) -> String {
+    if allowed.is_some_and(BTreeSet::is_empty) {
+        format!(
+            "Tool {tool} is not available: this request allows no tools. \
+             Do not call any tools; answer the request directly in plain text."
+        )
+    } else {
+        format!("Tool {tool} is not advertised")
+    }
 }
 
 /// Resolve an exec-backed native tool against the downstream catalog.
@@ -19907,8 +20027,25 @@ mod tests {
     }
 
     fn lock_live_registry_for_test() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        super::lock_live_registry_for_test()
+    }
+
+    #[test]
+    fn tool_less_request_tells_model_to_answer_in_plain_text() {
+        let none = BTreeSet::new();
+        let message = native_tool_unavailable_message("Read", Some(&none));
+        assert!(message.contains("Tool Read is not available"));
+        assert!(message.contains("plain text"));
+
+        let advertised = BTreeSet::from(["Bash".to_string()]);
+        assert_eq!(
+            native_tool_unavailable_message("Read", Some(&advertised)),
+            "Tool Read is not advertised"
+        );
+        assert_eq!(
+            native_tool_unavailable_message("Read", None),
+            "Tool Read is not advertised"
+        );
     }
 
     #[test]
