@@ -329,8 +329,7 @@ async fn preflight_account(
 ) -> SandPreflightAccount {
     let token_type =
         crate::providers::cursor::auth::cursor_access_token_type(&profile.auth.access_token);
-    let session_token =
-        crate::providers::cursor::auth::cursor_access_token_is_session(&profile.auth.access_token);
+    let session_token = crate::providers::cursor::auth::cursor_auth_supports_sand(&profile.auth);
     if !session_token {
         return SandPreflightAccount {
             id: profile.id,
@@ -342,7 +341,7 @@ async fn preflight_account(
             catalog_status: "skipped".to_string(),
             catalog_models: 0,
             configured_models: Vec::new(),
-            error: Some("Sand stream requires a session JWT".to_string()),
+            error: Some("Sand stream requires a session JWT (not an API key)".to_string()),
         };
     }
 

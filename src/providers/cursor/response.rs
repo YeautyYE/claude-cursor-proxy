@@ -411,6 +411,7 @@ pub struct AnthropicJsonAcc {
     cache_read: u64,
     cache_write: u64,
     estimated_input: u64,
+    cumulative_turn_usage: bool,
 }
 
 impl AnthropicJsonAcc {
@@ -435,7 +436,13 @@ impl AnthropicJsonAcc {
             cache_read: 0,
             cache_write: 0,
             estimated_input,
+            cumulative_turn_usage: false,
         }
+    }
+
+    pub fn with_cumulative_turn_usage(mut self, cumulative: bool) -> Self {
+        self.cumulative_turn_usage = cumulative;
+        self
     }
 
     pub fn push(&mut self, event: &CursorStreamEvent) {
@@ -528,11 +535,16 @@ impl AnthropicJsonAcc {
     }
 
     fn normalized_usage(&self) -> (u64, u64, u64, u64) {
-        crate::providers::cursor::sse::normalize_cursor_usage_for_anthropic(
-            self.input_tokens.max(self.estimated_input.max(1)),
+        if self.input_tokens == 0 && self.cache_read == 0 && self.cache_write == 0 {
+            return (self.estimated_input.max(1), self.output_tokens, 0, 0);
+        }
+        crate::providers::cursor::sse::normalize_cursor_usage_for_anthropic_with_estimate(
+            self.input_tokens,
             self.output_tokens,
             self.cache_read,
             self.cache_write,
+            self.estimated_input,
+            self.cumulative_turn_usage,
         )
     }
 
@@ -998,9 +1010,18 @@ pub fn estimate_request_input_tokens(req: &MessagesRequest) -> u64 {
 /// `CursorPromptParts` when it has applied checkpoint/delta options, avoiding a
 /// second full history render on the hot path.
 pub fn estimate_rendered_prompt_tokens(parts: &super::request::CursorPromptParts) -> u64 {
-    let system_chars = parts.custom_system_prompt.as_ref().map_or(0, String::len);
+    estimate_prompt_text_tokens(parts.custom_system_prompt.as_deref(), &parts.user_text)
+}
+
+/// Estimate tokens from an explicit system prompt + full user prompt text.
+///
+/// Checkpointed live turns render `parts.user_text` as a compact delta while
+/// also retaining the full-history `reset_user_text`; using the full text keeps
+/// the client context meter continuous instead of dipping to the delta size.
+pub fn estimate_prompt_text_tokens(custom_system_prompt: Option<&str>, user_text: &str) -> u64 {
+    let system_chars = custom_system_prompt.map_or(0, str::len);
     (system_chars
-        .saturating_add(parts.user_text.len())
+        .saturating_add(user_text.len())
         .saturating_add(3)
         / 4)
     .max(1) as u64
@@ -1940,6 +1961,57 @@ mod tests {
         assert!(
             tokens < (raw_chars / 4) as u64 / 10,
             "MCP schema should not be counted as raw prompt text: raw={raw_chars}, estimate={tokens}"
+        );
+    }
+
+    #[test]
+    fn estimate_prompt_text_tokens_counts_system_and_full_user_text() {
+        let est = estimate_prompt_text_tokens(Some(&"a".repeat(400)), &"b".repeat(800));
+        assert_eq!(est, 300);
+        assert_eq!(estimate_prompt_text_tokens(None, ""), 1);
+    }
+
+    #[test]
+    fn json_acc_bounds_cumulative_usage_and_preserves_cache_ratio() {
+        let mut acc = AnthropicJsonAcc::new_mode(88_000, false).with_cumulative_turn_usage(true);
+        acc.push(&CursorStreamEvent::TextDelta {
+            text: "done".to_string(),
+        });
+        acc.push(&CursorStreamEvent::Usage {
+            input_tokens: 122_466,
+            output_tokens: 120,
+            cache_read_tokens: 1_170_232,
+            cache_write_tokens: 0,
+        });
+        let json = acc.into_message_json("msg_acc_cum", "gemini-4-neon-high");
+        let input = json["usage"]["input_tokens"].as_u64().unwrap();
+        let cache_read = json["usage"]["cache_read_input_tokens"].as_u64().unwrap();
+        let cache_write = json["usage"]["cache_creation_input_tokens"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(input + cache_read + cache_write, 162_000);
+        assert!(cache_read > input);
+        assert_eq!(json["usage"]["output_tokens"].as_u64(), Some(120));
+    }
+
+    #[test]
+    fn json_acc_zero_usage_falls_back_and_full_cache_hit_keeps_zero_input() {
+        let empty = AnthropicJsonAcc::new_mode(4_200, false).with_cumulative_turn_usage(true);
+        assert_eq!(empty.usage_pair(), (4_200, 0));
+
+        let mut cached =
+            AnthropicJsonAcc::new_mode(100_000, false).with_cumulative_turn_usage(true);
+        cached.push(&CursorStreamEvent::Usage {
+            input_tokens: 0,
+            output_tokens: 10,
+            cache_read_tokens: 300_000,
+            cache_write_tokens: 0,
+        });
+        let json = cached.into_message_json("msg_acc_cache", "gemini-4-neon-high");
+        assert_eq!(json["usage"]["input_tokens"].as_u64(), Some(0));
+        assert_eq!(
+            json["usage"]["cache_read_input_tokens"].as_u64(),
+            Some(180_000)
         );
     }
 }

@@ -96,16 +96,20 @@ claude-cursor-proxy serve --port 11435    # 换端口
 - 已有会话的下一轮会在新账号下重开 Cursor 对话（客户端自动重发完整历史，上下文不丢）。
 
 `cursor auth status` 可查看当前生效的账号。注意：如果 `serve` 进程的环境里设了
-`CCP_CURSOR_AUTH_TOKEN`/`CURSOR_AUTH_TOKEN`，env token 会遮蔽存储的登录态，
+`CCP_CURSOR_API_KEY`/`CURSOR_API_KEY` 或 `CCP_CURSOR_AUTH_TOKEN`/`CURSOR_AUTH_TOKEN`，环境变量会遮蔽存储的登录态，
 热切换不会生效，需先取消该环境变量。
+
+> [!NOTE]
+> Cursor 用户 API 密钥（`CURSOR_API_KEY` / `--api-key`）通过官方 `AgentService`（CLI 协议）认证。Cursor 桌面端的 Sand 协议（`InferenceService/Stream`）仅接受浏览器/桌面端 Session Token。当使用 API 密钥时，代理会自动回退到 CLI 协议以确保请求正常完成，并在日志中输出提示。
 
 #### 多账号管理
 
-需要让新登录账号立即生效时使用 `login`；只想把账号加入账号池、保持当前账号继续
+需要让新登录账号立即生效时使用 `login`（或 `login --api-key <key>`）；只想把账号加入账号池、保持当前账号继续
 工作时使用 `add`：
 
 ```bash
 claude-cursor-proxy cursor auth add --label work
+claude-cursor-proxy cursor auth add --api-key crsr_... --label api-account
 claude-cursor-proxy cursor auth list
 claude-cursor-proxy cursor auth use ACCOUNT_ID
 claude-cursor-proxy cursor auth usage                 # 拉取全部账号
@@ -533,6 +537,7 @@ claude-cursor-proxy cursor auth status
 | `CCP_BIND_ADDRESS` | `127.0.0.1` | 监听地址（默认只本机） |
 | `CCP_ADVERTISED_MODELS` | 未设置 | `GET /v1/models` 的可选逗号白名单，适合托管桌面端模型选择器 |
 | `CCP_CURSOR_AUTH_TOKEN` | 未设置 | 手动覆盖 Cursor 登录令牌 |
+| `CCP_CURSOR_API_KEY` | 未设置 | Cursor 用户 API 密钥（`crsr_...`），优先于命令行 `--api-key`（避免泄露到进程列表或 shell 历史） |
 | `CCP_CURSOR_BASE_URL` | `https://api2.cursor.sh` | Cursor API 地址 |
 | `CCP_CURSOR_SAND_BASE_URL` | 跟随 `CCP_CURSOR_BASE_URL` | 可选的 Sand `InferenceService/Stream` / `RunInference` 专用地址 |
 | `CCP_CURSOR_SAND_CLIENT_VERSION` | `0.30.0` | Sand/Grok Bot API 身份版本；仅在私有网关明确要求时覆盖 |
@@ -648,6 +653,24 @@ export CCP_CURSOR_MODEL_ACCOUNTS='{"claude-fable-5":"work","gemini-*":"ACCOUNT_I
 ---
 
 ## MCP 故障排查
+
+### 客户端工具交接与历史
+
+`AskUserQuestion` 在收到查询或工具开始通知时立即暴露（Cursor 会阻塞等待
+`InteractionResponse` 而不会先发 END）；其他已完整接收的、在客户端工具目录中声明的
+结构化 MCP 调用使用有上限的 100 毫秒收集窗口（并行 `partial_tool_call` 参数流式传输时
+最多延后至 2 秒，且在 resume 未确认期间暂缓），不再要求 Cursor
+先发送 `turn_ended` 或 Connect END 才让客户端执行。交接前会检查已经
+接收的帧和错误；Connect 数据不完整，或仍有缓冲/混合 XML 工具调用时，
+仍等待正常边界。这是尽力而为的交接，不保证捕获交接后才到达的错误，
+也不会改变原生文件/shell 工具的执行方式或客户端权限检查。
+
+ToolSearch 的 `tool_reference` 会把发现的精确工具名作为带引号的历史
+数据保留，不会因此向已声明目录新增可执行工具。WebFetch 返回的内容
+和错误也会保留在完整及增量历史中。超时诊断只记录有数量上限的待处理
+工具标识和类型，不记录参数、命令或文件内容。
+
+### Lobster 会话断开
 
 如果 Claude Code 反复显示
 `MCP server 'plugin:lobster-channel:lobster-channel' not connected`，这条

@@ -1,3 +1,4 @@
+pub mod agent_summary;
 pub mod auth;
 pub mod catalog;
 pub mod client;
@@ -50,7 +51,6 @@ use crate::providers::cursor::auth::{
     CursorAccountProfile, CursorAuthSelection, clear_cursor_auth, cursor_account_digest,
     expired_auth_message, force_refresh_cursor_auth, list_cursor_accounts, load_cursor_auth,
     load_cursor_auth_for_model, missing_auth_message, refresh_cursor_account_for_usage,
-    run_cursor_login,
 };
 use crate::providers::cursor::client::{CursorError, CursorHttpClient, CursorRunOptions};
 use crate::providers::cursor::connect::{
@@ -74,8 +74,9 @@ use crate::providers::cursor::live::{
     live_error_is_same_request_retryable, live_error_is_upstream_already_active,
     live_error_needs_checkpoint_continue, live_pending_must_supersede,
     live_probe_error_blocks_new_run, live_request_fingerprint, live_resume_error_is_dead_driver,
-    live_run_key_for, live_sse_response, live_start_error_seals_tombstone,
-    local_overload_retry_after, same_request_retry_wait_ms,
+    live_run_key_for, live_sse_response, live_sse_response_with_options,
+    live_start_error_seals_tombstone, LiveUsageOptions, local_overload_retry_after,
+    same_request_retry_wait_ms,
 };
 use crate::providers::cursor::model::{
     anthropic_wire_model, resolve_cursor_model, resolve_sand_model_id,
@@ -90,7 +91,7 @@ use crate::providers::cursor::request::{
 use crate::providers::cursor::response::{
     AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent, decode_cursor_upstream_compaction,
     decode_cursor_upstream_with_allowed, decode_upstream_response_with_allowed,
-    estimate_rendered_prompt_tokens, estimate_request_input_tokens,
+    estimate_prompt_text_tokens, estimate_rendered_prompt_tokens, estimate_request_input_tokens,
 };
 use crate::providers::cursor::sand_inference::{
     SandInferenceClient, SandInferenceMessage, SandInferenceRequest, SandTransportStream,
@@ -1427,6 +1428,7 @@ fn remember_input_tokens(session_id: Option<&str>, input_tokens: Option<u64>) {
 fn tap_session_usage(
     session_id: String,
     mut events: mpsc::Receiver<LiveEventResult>,
+    usage: LiveUsageOptions,
 ) -> mpsc::Receiver<LiveEventResult> {
     let (tx, rx) = mpsc::channel(LIVE_USAGE_TAP_CAP);
     let output_closed = tx.clone();
@@ -1435,10 +1437,25 @@ fn tap_session_usage(
             _ = output_closed.closed() => None,
             item = events.recv() => item,
         } {
-            if let Ok(LiveRunEvent::Cursor(CursorStreamEvent::Usage { input_tokens, .. })) = &item
-                && *input_tokens > 0
+            if let Ok(LiveRunEvent::Cursor(CursorStreamEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+            })) = &item
             {
-                record_session_input_tokens(&session_id, *input_tokens);
+                let (norm_in, _, _, _) =
+                    crate::providers::cursor::sse::normalize_cursor_usage_for_anthropic_with_estimate(
+                        *input_tokens,
+                        *output_tokens,
+                        *cache_read_tokens,
+                        *cache_write_tokens,
+                        usage.estimated_input_tokens,
+                        usage.cumulative_turn_usage,
+                    );
+                if norm_in > 0 {
+                    record_session_input_tokens(&session_id, norm_in);
+                }
             }
             tokio::select! {
                 _ = output_closed.closed() => break,
@@ -1649,17 +1666,15 @@ fn live_sse_recording_usage(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
-    compaction_mode: bool,
+    usage: LiveUsageOptions,
 ) -> Response {
-    live_sse_response(
-        tap_session_usage(session_id.to_string(), events),
+    live_sse_response_with_options(
+        tap_session_usage(session_id.to_string(), events, usage),
         message_id,
         wire_model,
-        estimated_input,
         monitor,
-        compaction_mode,
+        usage,
     )
 }
 
@@ -2503,7 +2518,15 @@ async fn sand_direct_response_inner(
             .await;
         }
         let events = if let Some(session_id) = ctx.session_id.as_deref() {
-            tap_session_usage(session_id.to_string(), rx)
+            tap_session_usage(
+                session_id.to_string(),
+                rx,
+                LiveUsageOptions {
+                    estimated_input_tokens: estimated_input,
+                    compaction_mode,
+                    cumulative_turn_usage: false,
+                },
+            )
         } else {
             rx
         };
@@ -2649,7 +2672,15 @@ async fn sand_operation_subscription_response(
             .await;
         }
         let events = if let Some(session_id) = ctx.session_id.as_deref() {
-            tap_session_usage(session_id.to_string(), rx)
+            tap_session_usage(
+                session_id.to_string(),
+                rx,
+                LiveUsageOptions {
+                    estimated_input_tokens: estimated_input,
+                    compaction_mode,
+                    cumulative_turn_usage: false,
+                },
+            )
         } else {
             rx
         };
@@ -5347,6 +5378,7 @@ async fn maybe_rebalance_sand_account(
         .filter_map(|(index, profile)| {
             let token = profile.auth.access_token.trim();
             if token.is_empty()
+                || !crate::providers::cursor::auth::cursor_auth_supports_sand(&profile.auth)
                 || cursor_account_digest(token) == current_digest
                 || current_id == Some(profile.id.as_str())
                 || policy_rate_limit_preflight(&sand_model, "sand", token).is_err()
@@ -5698,6 +5730,11 @@ fn account_failover_candidates_from_profiles(
         .filter_map(|profile| {
             let token = profile.auth.access_token.trim();
             if token.is_empty() {
+                return None;
+            }
+            if client_type.trim().eq_ignore_ascii_case("sand")
+                && !crate::providers::cursor::auth::cursor_auth_supports_sand(&profile.auth)
+            {
                 return None;
             }
             let digest = cursor_account_digest(token);
@@ -7106,9 +7143,12 @@ fn spawn_streaming_live_sse(
         rx,
         message_id,
         wire_model,
-        estimated_input,
         monitor,
-        compaction_mode,
+        LiveUsageOptions {
+            estimated_input_tokens: estimated_input,
+            compaction_mode,
+            cumulative_turn_usage: false,
+        },
     )
 }
 
@@ -7962,49 +8002,50 @@ async fn run_live_retry_coordinator_with_panic_guard<F>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn live_downstream_response(
     want_stream: bool,
     session_id: &str,
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
-    compaction_mode: bool,
+    usage: LiveUsageOptions,
 ) -> Response {
     if want_stream {
-        live_sse_recording_usage(
-            session_id,
-            events,
-            message_id,
-            wire_model,
-            estimated_input,
-            monitor,
-            compaction_mode,
-        )
+        live_sse_recording_usage(session_id, events, message_id, wire_model, monitor, usage)
     } else {
-        live_json_recording_usage(
-            session_id,
-            events,
-            message_id,
-            wire_model,
-            estimated_input,
-            monitor,
-            compaction_mode,
-        )
-        .await
+        live_json_recording_usage(session_id, events, message_id, wire_model, monitor, usage).await
     }
 }
 
 async fn collect_live_events_to_json(
-    mut events: mpsc::Receiver<LiveEventResult>,
+    events: mpsc::Receiver<LiveEventResult>,
     message_id: &str,
     model: &str,
     estimated_input: u64,
     compaction_mode: bool,
 ) -> Result<serde_json::Value, String> {
-    let mut acc = AnthropicJsonAcc::new_mode(estimated_input, compaction_mode);
+    collect_live_events_to_json_with_options(
+        events,
+        message_id,
+        model,
+        LiveUsageOptions {
+            estimated_input_tokens: estimated_input,
+            compaction_mode,
+            cumulative_turn_usage: false,
+        },
+    )
+    .await
+}
+
+async fn collect_live_events_to_json_with_options(
+    mut events: mpsc::Receiver<LiveEventResult>,
+    message_id: &str,
+    model: &str,
+    usage: LiveUsageOptions,
+) -> Result<serde_json::Value, String> {
+    let mut acc = AnthropicJsonAcc::new_mode(usage.estimated_input_tokens, usage.compaction_mode)
+        .with_cumulative_turn_usage(usage.cumulative_turn_usage);
     let mut saw_end = false;
     let mut tool_handoff = false;
     // Keep this bit separate from `acc.has_useful()`: a compaction
@@ -8096,16 +8137,14 @@ async fn live_json_recording_usage(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
-    compaction_mode: bool,
+    usage: LiveUsageOptions,
 ) -> Response {
-    match collect_live_events_to_json(
-        tap_session_usage(session_id.to_string(), events),
+    match collect_live_events_to_json_with_options(
+        tap_session_usage(session_id.to_string(), events, usage),
         &message_id,
         &wire_model,
-        estimated_input,
-        compaction_mode,
+        usage,
     )
     .await
     {
@@ -9390,6 +9429,50 @@ impl Provider for CursorProvider {
                 );
             }
         };
+        if !xai_compact
+            && claude_agent_id(&ctx).is_some()
+            && agent_summary::is_agent_summary_request(&body)
+        {
+            let label = agent_summary::agent_summary_label(&body);
+            create_logger("cursor").info(
+                "agent_summary_local",
+                Some(serde_json::Map::from_iter([
+                    ("reqId".into(), serde_json::json!(&ctx.req_id)),
+                    (
+                        "sessionId".into(),
+                        serde_json::json!(ctx.session_id.as_deref()),
+                    ),
+                    ("agentId".into(), serde_json::json!(claude_agent_id(&ctx))),
+                    ("label".into(), serde_json::json!(&label)),
+                ])),
+            );
+            return agent_summary::agent_summary_response(
+                message_id,
+                wire_model,
+                label,
+                want_stream,
+            );
+        }
+        let (client_type, uses_sand) = if uses_sand
+            && !crate::providers::cursor::auth::cursor_auth_supports_sand(&auth_selection.auth)
+        {
+            create_logger("cursor").warn(
+                "sand_transport_unsupported_for_non_session_token",
+                Some(serde_json::Map::from_iter([
+                    ("model".into(), serde_json::json!(model)),
+                    (
+                        "account".into(),
+                        serde_json::json!(cursor_account_digest(&auth_selection.auth.access_token)),
+                    ),
+                ])),
+            );
+            if let Some(monitor) = ctx.monitor.as_ref() {
+                monitor.client_type_resolved(&ctx.req_id, "cli");
+            }
+            ("cli".to_string(), false)
+        } else {
+            (client_type, uses_sand)
+        };
         // Keep the account that was selected before opportunistic Sand
         // rebalancing. If the active lane is saturated, the request may be
         // moved to another saved profile below; that original profile should
@@ -10006,7 +10089,7 @@ impl Provider for CursorProvider {
         if let Some(events) = resumed_live_events.take() {
             let sid = session_id.expect("a resumed live run requires a session id");
             let identity = live_run_identity_with_account(sid, &ctx, Some(&account_key));
-            let estimated_input = estimate_rendered_prompt_tokens(&parts);
+            let estimated_input = estimate_prompt_text_tokens(custom_system, &reset_user_text);
             let monitor = ctx
                 .monitor
                 .clone()
@@ -10053,9 +10136,12 @@ impl Provider for CursorProvider {
                 events,
                 message_id,
                 wire_model,
-                estimated_input,
                 monitor,
-                xai_compact,
+                LiveUsageOptions {
+                    estimated_input_tokens: estimated_input,
+                    compaction_mode: xai_compact,
+                    cumulative_turn_usage: has_tool_results,
+                },
             )
             .await;
         }
@@ -10087,7 +10173,7 @@ impl Provider for CursorProvider {
             log_live_start_claude_headers(&ctx, sid, model, &client_type, xai_compact);
             let allowed = request_allowed_tools.clone();
             let mcp_tools = request_mcp_tools.clone();
-            let estimated_input = estimate_rendered_prompt_tokens(&parts);
+            let estimated_input = estimate_prompt_text_tokens(custom_system, &reset_user_text);
             let monitor = ctx
                 .monitor
                 .clone()
@@ -10178,9 +10264,12 @@ impl Provider for CursorProvider {
                         events,
                         message_id,
                         wire_model,
-                        estimated_input,
                         monitor,
-                        xai_compact,
+                        LiveUsageOptions {
+                            estimated_input_tokens: estimated_input,
+                            compaction_mode: xai_compact,
+                            cumulative_turn_usage: false,
+                        },
                     )
                     .await;
                 }
@@ -10748,12 +10837,16 @@ pub(crate) struct CursorCli;
 
 impl CliHandlers for CursorCli {
     fn login(&self) -> Result<(), anyhow::Error> {
-        // Capture the account being replaced so a hot swap is explicit.
+        self.login_with_api_key(None)
+    }
+
+    fn login_with_api_key(&self, api_key: Option<&str>) -> Result<(), anyhow::Error> {
         let previous_email = load_cursor_auth()
             .ok()
             .flatten()
             .and_then(|auth| auth.email);
-        let auth = run_cursor_login()?.ok_or_else(|| anyhow::anyhow!("Cursor login timed out"))?;
+        let auth = crate::providers::cursor::auth::run_cursor_login_flow(api_key, false, None)?
+            .ok_or_else(|| anyhow::anyhow!("Cursor login timed out"))?;
         println!("Cursor auth saved in {}", auth.source);
         if let Some(ref user_id) = auth.user_id {
             println!("User: {user_id}");
@@ -10783,8 +10876,8 @@ impl CliHandlers for CursorCli {
         if crate::providers::cursor::auth::env_cursor_token_present() {
             println!();
             println!(
-                "WARNING: CCP_CURSOR_AUTH_TOKEN/CURSOR_AUTH_TOKEN is set in this shell. Any \
-                 process started with that env (including `serve`) keeps using the env token \
+                "WARNING: CCP_CURSOR_AUTH_TOKEN/CURSOR_AUTH_TOKEN or CCP_CURSOR_API_KEY/CURSOR_API_KEY is set in this shell. Any \
+                 process started with that env (including `serve`) keeps using the env credentials \
                  and will NOT see this login. Unset the env var to use the stored account."
             );
         }
@@ -10822,7 +10915,7 @@ impl CliHandlers for CursorCli {
     fn logout(&self) -> Result<(), anyhow::Error> {
         clear_cursor_auth()?;
         println!(
-            "Cursor persistent auth cleared. Unset CCP_CURSOR_AUTH_TOKEN or CURSOR_AUTH_TOKEN if using env auth."
+            "Cursor persistent auth cleared. Unset CCP_CURSOR_AUTH_TOKEN/CURSOR_AUTH_TOKEN or CCP_CURSOR_API_KEY/CURSOR_API_KEY if using env auth."
         );
         println!(
             "A running `serve` keeps finishing in-flight runs with the old credentials; new \
@@ -12387,33 +12480,54 @@ mod tests {
         reset_policy_rate_limit_breaker_for_test();
     }
 
+    fn test_sand_session_jwt(label: &str) -> String {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "sub": label,
+                "exp": 4_102_444_800_i64,
+                "type": "session"
+            })
+            .to_string(),
+        );
+        format!("hdr.{payload}.sig")
+    }
+
     #[test]
     fn account_failover_candidates_skip_current_attempted_and_cooled_accounts() {
         let _guard = POLICY_RATE_LIMIT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         reset_policy_rate_limit_breaker_for_test();
+        let token_z = test_sand_session_jwt("token-z");
+        let token_a = test_sand_session_jwt("token-a");
+        let token_b = test_sand_session_jwt("token-b");
+        let token_c = test_sand_session_jwt("token-c-exhausted");
+        let token_api_key = test_sand_session_jwt("token-api-key");
+        let mut api_key_profile = failover_test_profile("api-key-account", &token_api_key);
+        api_key_profile.auth.api_key = Some("crsr_excluded".into());
         let profiles = vec![
-            failover_test_profile("z-account", "token-z"),
-            failover_test_profile("a-account", "token-a"),
-            failover_test_profile("b-account", "token-b"),
-            failover_test_profile("c-exhausted", "token-c-exhausted"),
+            failover_test_profile("z-account", &token_z),
+            failover_test_profile("a-account", &token_a),
+            failover_test_profile("b-account", &token_b),
+            failover_test_profile("c-exhausted", &token_c),
+            api_key_profile,
         ];
         note_policy_rate_limit(
             "gemini-3.6-flash-high",
             "sand",
-            "token-b",
+            &token_b,
             "ERROR_PRO_USER_RATE_LIMIT_EXCEEDED",
             Some("60"),
         );
         crate::providers::cursor::usage::store_sand_usage_evidence_for_test(
-            "token-c-exhausted",
+            &token_c,
             100.0,
             Some(false),
             None,
         );
         let mut attempted = BTreeSet::new();
-        attempted.insert(cursor_account_digest("token-z"));
+        attempted.insert(cursor_account_digest(&token_z));
         let candidates = account_failover_candidates_from_profiles(
             &profiles,
             "token-current",
@@ -12421,7 +12535,7 @@ mod tests {
             "sand",
             &attempted,
         );
-        assert_eq!(candidates, vec!["token-a"]);
+        assert_eq!(candidates, vec![token_a]);
         reset_policy_rate_limit_breaker_for_test();
     }
 
@@ -12583,11 +12697,15 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         reset_policy_rate_limit_breaker_for_test();
+        let token_a = test_sand_session_jwt("token-a");
+        let token_b = test_sand_session_jwt("token-b");
+        let token_c = test_sand_session_jwt("token-c");
+        let token_d = test_sand_session_jwt("token-d");
         let profiles = vec![
-            failover_test_profile("a-account", "token-a"),
-            failover_test_profile("b-account", "token-b"),
-            failover_test_profile("c-account", "token-c"),
-            failover_test_profile("d-account", "token-d"),
+            failover_test_profile("a-account", &token_a),
+            failover_test_profile("b-account", &token_b),
+            failover_test_profile("c-account", &token_c),
+            failover_test_profile("d-account", &token_d),
         ];
         let state = Arc::new(Mutex::new(AccountFailoverState::new("token-current")));
         let first = take_account_failover_candidate_from_profiles(
@@ -12618,9 +12736,9 @@ mod tests {
             "sand",
             &state,
         );
-        assert_eq!(first.as_deref(), Some("token-a"));
-        assert_eq!(second.as_deref(), Some("token-b"));
-        assert_eq!(third.as_deref(), Some("token-c"));
+        assert_eq!(first.as_deref(), Some(token_a.as_str()));
+        assert_eq!(second.as_deref(), Some(token_b.as_str()));
+        assert_eq!(third.as_deref(), Some(token_c.as_str()));
         assert!(fourth.is_none(), "all other accounts have been attempted");
         let state = state.lock().unwrap_or_else(|poison| poison.into_inner());
         assert_eq!(state.swaps, account_failover_swap_limit(&profiles));
@@ -12632,12 +12750,12 @@ mod tests {
         assert!(
             state
                 .attempted_accounts
-                .contains(&cursor_account_digest("token-a"))
+                .contains(&cursor_account_digest(&token_a))
         );
         assert!(
             state
                 .attempted_accounts
-                .contains(&cursor_account_digest("token-b"))
+                .contains(&cursor_account_digest(&token_b))
         );
         reset_policy_rate_limit_breaker_for_test();
     }
@@ -12702,9 +12820,9 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         reset_policy_rate_limit_breaker_for_test();
         let profiles = Arc::new(vec![
-            failover_test_profile("a-account", "token-a"),
-            failover_test_profile("b-account", "token-b"),
-            failover_test_profile("c-account", "token-c"),
+            failover_test_profile("a-account", &test_sand_session_jwt("token-a")),
+            failover_test_profile("b-account", &test_sand_session_jwt("token-b")),
+            failover_test_profile("c-account", &test_sand_session_jwt("token-c")),
         ]);
         let state = Arc::new(Mutex::new(AccountFailoverState::new("token-current")));
         let selected = Arc::new(Mutex::new(Vec::new()));
@@ -15457,7 +15575,11 @@ mod tests {
     #[tokio::test]
     async fn session_usage_tap_drops_upstream_receiver_when_output_closes() {
         let (upstream_tx, upstream_rx) = mpsc::channel::<LiveEventResult>(1);
-        let output_rx = tap_session_usage("tap-cancel".to_string(), upstream_rx);
+        let output_rx = tap_session_usage(
+            "tap-cancel".to_string(),
+            upstream_rx,
+            LiveUsageOptions::default(),
+        );
         drop(output_rx);
 
         tokio::time::timeout(Duration::from_secs(1), upstream_tx.closed())

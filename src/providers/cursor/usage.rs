@@ -304,7 +304,14 @@ pub fn persist_account_usage_for_profile(
                     .ok()
                     .filter(|token| !token.trim().is_empty())
             });
-        if current.as_deref() != Some(refreshed_auth.access_token.as_str()) {
+        let matches_env = if let Some(token) = current.as_deref() {
+            token == refreshed_auth.access_token.as_str()
+        } else if let Some(api_key) = crate::providers::cursor::auth::env_cursor_api_key() {
+            refreshed_auth.api_key.as_deref() == Some(api_key.as_str())
+        } else {
+            false
+        };
+        if !matches_env {
             return Ok(());
         }
         return persist_account_usage_with_metadata(

@@ -72,6 +72,23 @@ pub struct PendingCursorExec {
     pub kind: CursorExecKind,
 }
 
+impl CursorExecKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Read { .. } => "read",
+            Self::Write { .. } => "write",
+            Self::PiWrite { .. } => "pi_write",
+            Self::PiEdit { .. } => "pi_edit",
+            Self::PiEditContinuation { .. } => "pi_edit_continuation",
+            Self::Delete { .. } => "delete",
+            Self::Grep { .. } => "grep",
+            Self::Ls { .. } => "ls",
+            Self::Shell { .. } => "shell",
+            Self::ClientOnly => "client_only",
+        }
+    }
+}
+
 impl PendingCursorExec {
     pub fn from_server(exec: &ExecServerMessage) -> Option<Self> {
         let mapped = super::native_tools::map_exec_server_message(exec)?;

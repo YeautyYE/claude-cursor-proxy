@@ -490,6 +490,11 @@ impl ResumeAdmission {
         }
     }
 
+    fn is_in_flight(&self) -> bool {
+        let (_, state) = Self::unpack(self.packed.load(Ordering::Acquire));
+        state == RESUME_ADMISSION_IN_FLIGHT
+    }
+
     fn claim_expired(&self) -> bool {
         let mut current = self.packed.load(Ordering::Acquire);
         loop {
@@ -745,6 +750,18 @@ impl CursorLiveRunHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) fn has_pending_tools(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub(crate) fn is_resume_in_flight(&self) -> bool {
+        self.resume_in_flight.is_in_flight()
     }
 
     pub fn is_completed(&self) -> bool {
@@ -1148,10 +1165,13 @@ fn encode_tool_result_batch(
     Ok(frames)
 }
 
-/// Pending native execs are split into an exposed batch (Claude Code has seen
-/// these tool ids and is executing them) and a collecting batch (new execs that
-/// arrived before, or unusually just after, the downstream segment closed).
-/// This prevents a late parallel exec from being silently discarded.
+const CLIENT_ONLY_HANDOFF_QUIET: Duration = Duration::from_millis(100);
+const CLIENT_ONLY_PARTIAL_MAX_WAIT: Duration = Duration::from_millis(2_000);
+
+fn normalize_tool_use_id(raw: &str) -> String {
+    raw.replace(['\n', '\r'], "_")
+}
+
 #[derive(Debug, Default)]
 struct PendingExecState {
     awaiting: Vec<PendingCursorExec>,
@@ -1175,6 +1195,11 @@ impl PendingExecState {
     }
 
     fn queue(&mut self, mut exec: PendingCursorExec, quiet: Duration) -> bool {
+        let quiet = if Self::is_client_only_handoff(&exec) {
+            quiet.max(CLIENT_ONLY_HANDOFF_QUIET)
+        } else {
+            quiet
+        };
         let discriminator = exec
             .exec_id
             .as_deref()
@@ -1190,7 +1215,7 @@ impl PendingExecState {
         // without this suffix, a delayed result from the old Run could resume
         // a same-named exec in the replacement. Collapse newlines first so
         // grok-build's `[A-Za-z0-9_-]` sanitizer keeps a single matchable token.
-        exec.tool_use_id = exec.tool_use_id.replace(['\n', '\r'], "_");
+        exec.tool_use_id = normalize_tool_use_id(&exec.tool_use_id);
         if let Some(generation) = self.run_generation.as_deref() {
             exec.tool_use_id = format!("{}__cursor_run_{generation}", exec.tool_use_id);
         }
@@ -1243,18 +1268,62 @@ impl PendingExecState {
         .flatten()
     }
 
-    fn collecting_has_lifecycle(&self) -> bool {
-        // MCP sibling `spawn_subagent` may flush on a quiet window.
-        // XML-recovered lifecycle uses `client_only_*` exec ids and must wait
-        // for `turn_ended` — tearing after the first streamed chunk dumps the
-        // rest as visible `<tool_use>` XML.
-        self.collecting.iter().any(|exec| {
-            is_grok_build_subagent_lifecycle_tool(&exec.claude_name)
-                && exec
-                    .exec_id
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with("mcp_"))
-        })
+    fn is_client_only_handoff(exec: &PendingCursorExec) -> bool {
+        matches!(exec.kind, CursorExecKind::ClientOnly)
+            && exec
+                .exec_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("mcp_") || id.starts_with("ask_"))
+    }
+
+    fn collecting_can_handoff(&self) -> bool {
+        !self.collecting.is_empty() && self.collecting.iter().all(Self::is_client_only_handoff)
+    }
+
+    fn extend_client_only_deadline_for_partial(&mut self, now: Instant) {
+        if !self.collecting_can_handoff() {
+            return;
+        }
+        let Some(since) = self.collecting_since else {
+            return;
+        };
+        let max_deadline = tokio::time::Instant::from_std(since + CLIENT_ONLY_PARTIAL_MAX_WAIT);
+        let extended = (tokio::time::Instant::now() + CLIENT_ONLY_HANDOFF_QUIET).min(max_deadline);
+        if now < since + CLIENT_ONLY_PARTIAL_MAX_WAIT {
+            self.collect_deadline = Some(
+                self.collect_deadline
+                    .map_or(extended, |current| current.max(extended).min(max_deadline)),
+            );
+        }
+    }
+
+    fn collecting_diagnostics(&self) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.collecting
+                .iter()
+                .take(16)
+                .map(|exec| {
+                    let kind = match &exec.kind {
+                        CursorExecKind::Read { .. } => "Read",
+                        CursorExecKind::Write { .. } => "Write",
+                        CursorExecKind::PiWrite { .. } => "PiWrite",
+                        CursorExecKind::PiEdit { .. } => "PiEdit",
+                        CursorExecKind::PiEditContinuation { .. } => "PiEditContinuation",
+                        CursorExecKind::Delete { .. } => "Delete",
+                        CursorExecKind::Grep { .. } => "Grep",
+                        CursorExecKind::Ls { .. } => "Ls",
+                        CursorExecKind::Shell { .. } => "Shell",
+                        CursorExecKind::ClientOnly => "ClientOnly",
+                    };
+                    serde_json::json!({
+                        "id": exec.id,
+                        "execId": exec.exec_id,
+                        "name": exec.claude_name,
+                        "kind": kind,
+                    })
+                })
+                .collect(),
+        )
     }
 
     fn expose(&mut self) -> Vec<PendingCursorExec> {
@@ -1343,7 +1412,12 @@ impl PendingExecState {
         self.awaiting.clear();
         self.awaiting_since = None;
         if !self.collecting.is_empty() && self.collect_deadline.is_none() {
-            self.collect_deadline = Some(tokio::time::Instant::now());
+            let now = tokio::time::Instant::now();
+            self.collect_deadline = Some(if self.collecting_can_handoff() {
+                now + CLIENT_ONLY_HANDOFF_QUIET
+            } else {
+                now
+            });
         }
     }
 
@@ -1518,6 +1592,7 @@ struct LogicalToolTracker {
     oldest_since: Option<Instant>,
     /// Aggregated `partial_tool_call.args_text_delta` keyed by call_id.
     partial_args: HashMap<String, String>,
+    consumed_partial_keys: HashSet<String>,
     /// Pi Edit calls are announced on `ToolCallStarted.tool_call.pi_edit_tool_call`
     /// (field 63) before the filesystem exec envelope (field 47).  Most Cursor
     /// versions send both.  A few versions only send field 63, however; keep
@@ -1914,8 +1989,10 @@ impl LogicalToolTracker {
             }
         }
         self.partial_args.remove(&fallback.call_id);
+        self.consumed_partial_keys.remove(&fallback.call_id);
         if !fallback.model_call_id.is_empty() {
             self.partial_args.remove(&fallback.model_call_id);
+            self.consumed_partial_keys.remove(&fallback.model_call_id);
         }
     }
 
@@ -2060,6 +2137,22 @@ impl LogicalToolTracker {
         };
         let entry = self.partial_args.entry(key.to_string()).or_default();
         accumulate_partial_args_text(entry, delta);
+        self.consumed_partial_keys.remove(key);
+    }
+
+    fn mark_partial_consumed(&mut self, call_id: &str, model_call_id: &str) {
+        if !call_id.is_empty() && self.partial_args.contains_key(call_id) {
+            self.consumed_partial_keys.insert(call_id.to_string());
+        }
+        if !model_call_id.is_empty() && self.partial_args.contains_key(model_call_id) {
+            self.consumed_partial_keys.insert(model_call_id.to_string());
+        }
+    }
+
+    fn has_unconsumed_partial_args(&self) -> bool {
+        self.partial_args
+            .keys()
+            .any(|key| !self.consumed_partial_keys.contains(key))
     }
 
     fn partial_args_for(&self, call_id: &str, model_call_id: &str) -> Option<&str> {
@@ -2078,6 +2171,7 @@ impl LogicalToolTracker {
         if !call_id.is_empty() {
             self.named.remove(call_id);
             self.partial_args.remove(call_id);
+            self.consumed_partial_keys.remove(call_id);
         } else {
             let mut remove_model = false;
             if let Some(count) = self.anonymous_by_model.get_mut(model_call_id) {
@@ -2123,8 +2217,10 @@ impl LogicalToolTracker {
         }
         if removed {
             self.partial_args.remove(&exec.tool_use_id);
+            self.consumed_partial_keys.remove(&exec.tool_use_id);
             if let Some(exec_id) = exec.exec_id.as_deref() {
                 self.partial_args.remove(exec_id);
+                self.consumed_partial_keys.remove(exec_id);
             }
         }
         if self.is_empty() {
@@ -2184,6 +2280,7 @@ impl LogicalToolTracker {
         self.named.clear();
         self.anonymous_by_model.clear();
         self.partial_args.clear();
+        self.consumed_partial_keys.clear();
         // Drop fallback payloads through the same cleanup path used by an
         // authoritative exec.  This also removes legacy marker/partial-args
         // entries left by an older driver generation.
@@ -3119,7 +3216,9 @@ impl LiveRunRegistry {
             Self::prune_finished(&mut runs);
             match runs.runs.get(&key) {
                 Some(LiveRunEntry::Running(handle))
-                    if !handle.is_completed() && !handle.pending_tools().is_empty() =>
+                    if !handle.is_completed()
+                        && handle.has_pending_tools()
+                        && !handle.is_resume_in_flight() =>
                 {
                     let handle = Arc::clone(handle);
                     runs.remove_key(&key);
@@ -9245,11 +9344,6 @@ async fn drive_live_run(
                     break;
                 }
             }
-            if keep_running && pending.can_expose() && pending.collecting_has_lifecycle() {
-                if !expose_collected_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay).await {
-                    keep_running = false;
-                }
-            }
             keep_running
         }};
     }
@@ -9434,6 +9528,16 @@ async fn drive_live_run(
                     (
                         "pendingCollecting".into(),
                         serde_json::json!(pending.collecting.len()),
+                    ),
+                    (
+                        "pendingCollectingTools".into(),
+                        pending.collecting_diagnostics(),
+                    ),
+                    (
+                        "pendingCollectingAgeMs".into(),
+                        serde_json::json!(pending.collecting_since.map(|since| {
+                            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        })),
                     ),
                     (
                         "acceptedResumeUnconfirmed".into(),
@@ -9717,10 +9821,17 @@ async fn drive_live_run(
             break 'driver;
         }
         let batch_deadline = pending.native_collect_deadline().or_else(|| {
-            pending
-                .collecting_has_lifecycle()
-                .then(|| pending.client_only_collect_deadline())
-                .flatten()
+            (held_turn_end_frames.is_empty()
+                && decoder.buffered() == 0
+                && !xml_parser.has_buffered_content())
+            .then(|| {
+                client_only_handoff_deadline(
+                    &pending,
+                    &logical_tools_waiting,
+                    accepted_resume_unconfirmed,
+                )
+            })
+            .flatten()
         });
         let coalesce_deadline = coalescer.deadline();
         tokio::select! {
@@ -10409,13 +10520,22 @@ async fn drive_live_run(
                             {
                                 break 'driver;
                             }
-                        } else if pending.collecting_has_lifecycle()
-                            && pending
-                                .client_only_collect_deadline()
-                                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                        } else if decoder.buffered() == 0
+                            && !xml_parser.has_buffered_content()
+                            && upstream.is_empty()
+                            && prefetched_upstream.is_empty()
+                            && client_only_handoff_deadline(
+                                &pending,
+                                &logical_tools_waiting,
+                                accepted_resume_unconfirmed,
+                            )
+                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
                         {
                             if !flush_coalescer(&mut sink, &mut deferred, &mut segment_replay, &mut coalescer).await {
                                 break 'driver;
+                            }
+                            if !upstream.is_empty() || !prefetched_upstream.is_empty() {
+                                continue 'driver;
                             }
                             if !expose_collected_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay)
                                 .await
@@ -10790,13 +10910,25 @@ async fn drive_live_run(
                 if !flush_coalescer(&mut sink, &mut deferred, &mut segment_replay, &mut coalescer).await {
                     break 'driver;
                 }
-                let exposed = if pending.collecting_has_lifecycle()
+                if !upstream.is_empty() || !prefetched_upstream.is_empty() {
+                    continue 'driver;
+                }
+                let exposed = if pending.collecting_can_handoff()
                     && pending.native_collect_deadline().is_none()
+                    && !accepted_resume_unconfirmed
+                    && client_only_handoff_deadline(
+                        &pending,
+                        &logical_tools_waiting,
+                        accepted_resume_unconfirmed,
+                    )
+                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
                 {
                     expose_collected_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay).await
-                } else {
+                } else if pending.native_collect_deadline().is_some() {
                     expose_collected_native_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay)
                         .await
+                } else {
+                    true
                 };
                 if !exposed {
                     break 'driver;
@@ -11931,7 +12063,9 @@ async fn process_interaction_update(
             &partial.model_call_id,
             &partial.args_text_delta,
         );
-        *last_progress = Instant::now();
+        let now = Instant::now();
+        pending.extend_client_only_deadline_for_partial(now);
+        *last_progress = now;
         *useful = true;
     }
     if let Some(delta) = update.tool_call_delta {
@@ -12011,6 +12145,7 @@ async fn process_interaction_update(
                 .map(str::to_owned);
             if let Some(args_text) = streamed.as_deref() {
                 merge_partial_args_json(&mut mapped, args_text);
+                logical_tools_waiting.mark_partial_consumed(&started.call_id, &started.model_call_id);
             }
             let provider = mcp_provider_identifier(&started);
             if let Some(emit_name) =
@@ -12081,7 +12216,9 @@ async fn process_interaction_update(
                 // sends AskQuestionInteractionQuery and blocks waiting for
                 // InteractionResponse without emitting turn_ended.
                 exec.claude_input = adapt_client_tool_input(&emit_name, mapped.input.clone());
-                pending.queue(exec, Duration::ZERO);
+                if !pending_has_client_only(pending, &exec) {
+                    pending.queue(exec, Duration::ZERO);
+                }
                 *useful = true;
                 *last_progress = Instant::now();
                 return expose_collected_tools(pending, pending_shared, sink, replay).await;
@@ -12143,7 +12280,9 @@ async fn process_interaction_update(
                 let mut exec = mcp_client_only_pending_exec(&mapped);
                 exec.claude_name = emit_name.clone();
                 exec.claude_input = adapt_client_tool_input(&emit_name, mapped.input.clone());
-                pending.queue(exec, Duration::ZERO);
+                if !pending_has_client_only(pending, &exec) {
+                    pending.queue(exec, Duration::ZERO);
+                }
                 *useful = true;
                 *last_progress = Instant::now();
                 return expose_collected_tools(pending, pending_shared, sink, replay).await;
@@ -12285,6 +12424,7 @@ async fn process_interaction_update(
                 // unless native execs are still collecting (mixed keep-alive).
                 return expose_collected_tools(pending, pending_shared, sink, replay).await;
             }
+            log_turn_ended_pending(pending);
             report_terminal_error(
                 sink,
                 terminal_error,
@@ -12611,6 +12751,40 @@ async fn report_terminal_error(
             }
         }
     }
+}
+
+fn log_turn_ended_pending(pending: &PendingExecState) {
+    let describe = |execs: &[PendingCursorExec]| {
+        execs
+            .iter()
+            .map(|exec| {
+                serde_json::json!({
+                    "id": exec.id,
+                    "execId": exec.exec_id,
+                    "toolUseId": exec.tool_use_id,
+                    "name": exec.claude_name,
+                    "kind": exec.kind.label(),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    crate::logging::create_logger("cursor").warn(
+        "turn_ended_pending_native",
+        Some(serde_json::Map::from_iter([
+            (
+                "awaiting".to_string(),
+                serde_json::json!(describe(&pending.awaiting)),
+            ),
+            (
+                "collecting".to_string(),
+                serde_json::json!(describe(&pending.collecting)),
+            ),
+            (
+                "emittedToolUses".to_string(),
+                serde_json::json!(pending.emitted_tool_use_ids.len()),
+            ),
+        ])),
+    );
 }
 
 fn store_terminal_error(terminal_error: &Arc<Mutex<Option<TerminalOutcome>>>, message: &str) {
@@ -13583,14 +13757,42 @@ fn query_client_only_pending_exec(
     exec
 }
 
+fn client_only_handoff_deadline(
+    pending: &PendingExecState,
+    logical: &LogicalToolTracker,
+    accepted_resume_unconfirmed: bool,
+) -> Option<tokio::time::Instant> {
+    if !pending.collecting_can_handoff() || accepted_resume_unconfirmed {
+        return None;
+    }
+    let base = pending.client_only_collect_deadline()?;
+    if logical.has_unconsumed_partial_args()
+        && let Some(since) = pending.collecting_since
+    {
+        let cap = tokio::time::Instant::from_std(since + CLIENT_ONLY_PARTIAL_MAX_WAIT);
+        if tokio::time::Instant::now() < cap {
+            return Some(base.max((tokio::time::Instant::now() + CLIENT_ONLY_HANDOFF_QUIET).min(cap)));
+        }
+    }
+    Some(base)
+}
+
 fn pending_has_client_only(pending: &PendingExecState, exec: &PendingCursorExec) -> bool {
+    let normalized_id = normalize_tool_use_id(&exec.tool_use_id);
+    let run_tool_use_id = pending
+        .run_generation
+        .as_ref()
+        .map(|generation| format!("{normalized_id}__cursor_run_{generation}"));
     pending.all().any(|queued| {
-        queued.claude_name == exec.claude_name
-            || queued.tool_use_id == exec.tool_use_id
-            || queued
-                .tool_use_id
-                .starts_with(&format!("{}__cursor_run_", exec.tool_use_id))
-            || queued.exec_id == exec.exec_id
+        matches!(queued.kind, CursorExecKind::ClientOnly)
+            && (queued.tool_use_id == exec.tool_use_id
+                || queued.tool_use_id == normalized_id
+                || run_tool_use_id.as_ref() == Some(&queued.tool_use_id)
+                || exec
+                    .exec_id
+                    .as_ref()
+                    .filter(|id| !id.is_empty())
+                    .is_some_and(|id| queued.exec_id.as_ref() == Some(id)))
     })
 }
 
@@ -14480,6 +14682,13 @@ fn anthropic_sse_keepalive_bytes() -> Vec<u8> {
     bytes
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveUsageOptions {
+    pub estimated_input_tokens: u64,
+    pub compaction_mode: bool,
+    pub cumulative_turn_usage: bool,
+}
+
 pub fn live_sse_response(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
@@ -14488,6 +14697,29 @@ pub fn live_sse_response(
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
     compaction_mode: bool,
 ) -> Response {
+    live_sse_response_with_options(
+        events,
+        message_id,
+        model,
+        monitor,
+        LiveUsageOptions {
+            estimated_input_tokens,
+            compaction_mode,
+            cumulative_turn_usage: false,
+        },
+    )
+}
+
+pub fn live_sse_response_with_options(
+    events: mpsc::Receiver<LiveEventResult>,
+    message_id: String,
+    model: String,
+    monitor: Option<(crate::monitor::MonitorHandle, String)>,
+    usage: LiveUsageOptions,
+) -> Response {
+    let estimated_input_tokens = usage.estimated_input_tokens;
+    let compaction_mode = usage.compaction_mode;
+    let cumulative_turn_usage = usage.cumulative_turn_usage;
     struct State {
         events: mpsc::Receiver<LiveEventResult>,
         encoder: CursorSseEncoder,
@@ -14510,6 +14742,7 @@ pub fn live_sse_response(
         CursorSseEncoder::new(message_id, model)
     };
     encoder.seed_estimated_input_tokens(estimated_input_tokens);
+    encoder.set_cumulative_turn_usage(cumulative_turn_usage);
     if let Some((ref handle, ref req_id)) = monitor {
         let (input_tokens, output_tokens) = encoder.current_usage();
         handle.usage_updated(
@@ -19810,7 +20043,7 @@ mod tests {
             Duration::ZERO,
         );
         assert!(
-            !xml_state.collecting_has_lifecycle(),
+            !xml_state.collecting_can_handoff(),
             "XML spawn_subagent must wait for turn_ended, not the MCP sibling quiet window"
         );
 
@@ -19827,7 +20060,7 @@ mod tests {
             Duration::ZERO,
         );
         assert!(
-            mcp_state.collecting_has_lifecycle(),
+            mcp_state.collecting_can_handoff(),
             "MCP sibling spawn must still flush on the quiet window"
         );
     }
@@ -25996,7 +26229,7 @@ mod tests {
                 "XML {call_id} must stay on the BiDi until turn_ended so later chunks can join"
             );
             assert!(
-                !pending.collecting_has_lifecycle(),
+                !pending.collecting_can_handoff(),
                 "XML lifecycle must not arm the MCP sibling flush after {call_id}"
             );
         }
@@ -31255,5 +31488,248 @@ mod tests {
             .expect("attach ack not dropped")
             .expect_err("a different operation must not receive this segment");
         assert_eq!(error.status, 503);
+    }
+
+    #[test]
+    fn client_only_deduplication_handles_empty_exec_ids_and_newlines() {
+        let mut state = PendingExecState::for_run("identity-test");
+        let first = PendingCursorExec {
+            id: 1,
+            exec_id: Some(String::new()),
+            tool_use_id: "first\ncall".into(),
+            claude_name: "AskUserQuestion".into(),
+            claude_input: serde_json::json!({}),
+            kind: CursorExecKind::ClientOnly,
+        };
+        state.queue(first.clone(), Duration::ZERO);
+        let second = PendingCursorExec {
+            id: 2,
+            tool_use_id: "second".into(),
+            ..first.clone()
+        };
+        assert!(!pending_has_client_only(&state, &second));
+        assert!(pending_has_client_only(&state, &first));
+    }
+
+    #[test]
+    fn pending_collecting_diagnostics_omit_arguments_and_bound_output() {
+        let mut state = PendingExecState::default();
+        for id in 1..=20 {
+            state.queue(
+                PendingCursorExec {
+                    id,
+                    exec_id: Some(format!("exec-{id}")),
+                    tool_use_id: format!("tool-{id}"),
+                    claude_name: "Bash".into(),
+                    claude_input: serde_json::json!({"command": "private-tool-argument"}),
+                    kind: CursorExecKind::Shell {
+                        command: "private-shell-command".into(),
+                        working_directory: "private-working-directory".into(),
+                        streaming: false,
+                    },
+                },
+                Duration::ZERO,
+            );
+        }
+        let diagnostics = state.collecting_diagnostics();
+        assert_eq!(diagnostics.as_array().unwrap().len(), 16);
+        assert_eq!(diagnostics[0]["name"], "Bash");
+        assert_eq!(diagnostics[0]["kind"], "Shell");
+        assert_eq!(diagnostics[0]["execId"], "exec-1");
+        assert!(!diagnostics.to_string().contains("private-"));
+    }
+
+    #[test]
+    fn complete_awaiting_uses_client_only_quiet_window_and_respects_unconfirmed_resume() {
+        let mut state = PendingExecState::default();
+        state.queue(pending_exec(1, "native-read"), Duration::from_millis(10));
+        state.queue(
+            PendingCursorExec {
+                id: 2,
+                exec_id: Some("mcp_echo".into()),
+                tool_use_id: "mcp-echo".into(),
+                claude_name: "mcp__srv__echo".into(),
+                claude_input: serde_json::json!({}),
+                kind: CursorExecKind::ClientOnly,
+            },
+            Duration::ZERO,
+        );
+        state.expose_native();
+        assert_eq!(state.awaiting.len(), 1);
+        assert_eq!(state.collecting.len(), 1);
+        let before = tokio::time::Instant::now();
+        state.complete_awaiting();
+        let deadline = state.client_only_collect_deadline().expect("deadline set");
+        assert!(deadline >= before + Duration::from_millis(80));
+        let logical = LogicalToolTracker::default();
+        assert!(client_only_handoff_deadline(&state, &logical, true).is_none());
+        assert!(client_only_handoff_deadline(&state, &logical, false).is_some());
+    }
+
+    #[test]
+    fn partial_tool_call_defers_client_only_handoff_up_to_cap() {
+        let mut state = PendingExecState::default();
+        state.queue(
+            PendingCursorExec {
+                id: 1,
+                exec_id: Some("mcp_first".into()),
+                tool_use_id: "mcp-first".into(),
+                claude_name: "mcp__srv__first".into(),
+                claude_input: serde_json::json!({}),
+                kind: CursorExecKind::ClientOnly,
+            },
+            Duration::ZERO,
+        );
+        let mut logical = LogicalToolTracker::default();
+        logical.remember_partial_args("mcp-second", "model-2", r#"{"path":"a"}"#);
+        assert!(logical.has_unconsumed_partial_args());
+
+        let now = tokio::time::Instant::now();
+        let deferred = client_only_handoff_deadline(&state, &logical, false).expect("deadline");
+        assert!(deferred >= now + Duration::from_millis(80));
+
+        logical.mark_partial_consumed("mcp-second", "model-2");
+        assert!(!logical.has_unconsumed_partial_args());
+
+        logical.remember_partial_args("mcp-second", "model-2", r#","b":1}"#);
+        assert!(logical.has_unconsumed_partial_args());
+
+        state.collecting_since = Some(Instant::now() - CLIENT_ONLY_PARTIAL_MAX_WAIT - Duration::from_millis(50));
+        let expired_base = tokio::time::Instant::now() - Duration::from_millis(10);
+        state.collect_deadline = Some(expired_base);
+        assert_eq!(
+            client_only_handoff_deadline(&state, &logical, false),
+            Some(expired_base)
+        );
+    }
+
+    #[test]
+    fn cancel_parked_only_leaves_resume_in_flight_run_alone() {
+        let _guard = lock_live_registry_for_test();
+        LiveRunRegistry::clear();
+        let session = format!("resume-in-flight-{}", uuid::Uuid::new_v4());
+        let handle = insert_live_run_for_test(&session, None, "run-in-flight", 42, true);
+        assert!(handle.has_pending_tools());
+        assert!(!handle.is_resume_in_flight());
+        handle
+            .resume_in_flight
+            .try_admit(Instant::now())
+            .expect("enter in-flight");
+        assert!(handle.is_resume_in_flight());
+        assert!(!LiveRunRegistry::cancel_parked_only(&session, None));
+        assert!(!handle.is_cancel_requested());
+        handle.resume_in_flight.release();
+        assert!(LiveRunRegistry::cancel_parked_only(&session, None));
+        assert!(handle.is_cancel_requested());
+        LiveRunRegistry::clear();
+    }
+
+    fn advertised_mcp_driver_wire() -> Bytes {
+        let name = "mcp__compat_test__echo";
+        let message = proto::AgentServerMessage {
+            interaction_update: Some(InteractionUpdate {
+                tool_call_started: Some(proto::ToolCallStarted {
+                    call_id: "mcp-echo-call".into(),
+                    model_call_id: "mcp-echo-model".into(),
+                    tool_call: Some(proto::ToolCall {
+                        mcp_tool_call: Some(proto::McpToolCall {
+                            args: Some(proto::McpArgs {
+                                name: name.into(),
+                                tool_name: name.into(),
+                                tool_call_id: "mcp-echo-call".into(),
+                                provider_identifier: "compat_test".into(),
+                                args: HashMap::from([("text".into(), br#""hello""#.to_vec())]),
+                            }),
+                        }),
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        encode_connect_frame(message.encode_to_vec(), 0)
+    }
+
+    #[tokio::test]
+    async fn driver_advertised_mcp_started_handoff_does_not_wait_for_end() {
+        let session = format!("mcp-handoff-{}", uuid::Uuid::new_v4());
+        let name = "mcp__compat_test__echo";
+        let mut harness =
+            spawn_attach_replay_driver_with_tools(&session, BTreeSet::from([name.into()]));
+        harness
+            .upstream_tx
+            .send(Ok(Some(advertised_mcp_driver_wire())))
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), harness.event_rx.recv())
+            .await
+            .expect("complete advertised MCP call must not wait for END or idle timeout")
+            .expect("MCP tool batch")
+            .expect("MCP handoff must not fail");
+        assert!(matches!(
+            event,
+            LiveRunEvent::NativeToolBatch(tools)
+                if tools.len() == 1
+                    && tools[0].name == name
+                    && tools[0].input == serde_json::json!({"text": "hello"})
+        ));
+    }
+
+    #[tokio::test]
+    async fn driver_mcp_handoff_preserves_complete_and_partial_xml_until_end() {
+        for partial in [false, true] {
+            let session = format!("mcp-xml-handoff-{}", uuid::Uuid::new_v4());
+            let mut harness = spawn_attach_replay_driver_with_tools(
+                &session,
+                BTreeSet::from(["mcp__compat_test__echo".into(), "Workflow".into()]),
+            );
+            let prefix = r#"<tool_use id="xml-workflow" name="Workflow">{"name":"deep-research"}"#;
+            let text = if partial {
+                prefix.to_string()
+            } else {
+                format!("{prefix}</tool_use>")
+            };
+            let xml = xml_tool_use_frame(&text);
+            let mut wire = encode_connect_frame(xml.payload, xml.flags).to_vec();
+            wire.extend_from_slice(&advertised_mcp_driver_wire());
+            harness
+                .upstream_tx
+                .send(Ok(Some(Bytes::from(wire))))
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(CLIENT_ONLY_HANDOFF_QUIET * 2, harness.event_rx.recv())
+                    .await
+                    .is_err(),
+                "MCP quiet handoff must not expose/drop XML before END (partial={partial})"
+            );
+            let mut ending = Vec::new();
+            if partial {
+                let xml = xml_tool_use_frame("</tool_use>");
+                ending.extend_from_slice(&encode_connect_frame(xml.payload, xml.flags));
+            }
+            ending.extend_from_slice(&encode_connect_frame(Vec::new(), FLAG_END));
+            harness
+                .upstream_tx
+                .send(Ok(Some(Bytes::from(ending))))
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(2), harness.event_rx.recv())
+                .await
+                .expect("END must release the complete mixed batch")
+                .expect("mixed tool batch")
+                .expect("mixed handoff must not fail");
+            let LiveRunEvent::NativeToolBatch(tools) = event else {
+                panic!("expected mixed tool batch, got {event:?}");
+            };
+            assert_eq!(tools.len(), 2, "both XML and MCP calls must survive");
+            assert!(tools.iter().any(|tool| tool.name == "Workflow"));
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| tool.name == "mcp__compat_test__echo")
+            );
+        }
     }
 }
