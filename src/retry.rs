@@ -71,10 +71,7 @@ pub fn is_provider_resource_exhausted(message: &str) -> bool {
         .collect::<String>();
     let provider_error =
         compact.contains("error_provider_error") || compact.contains("providererror");
-    if !provider_error || !provider_status_is_non_retryable_4xx(&compact) {
-        return false;
-    }
-    true
+    provider_error && provider_status_is_non_retryable_4xx(&compact)
 }
 
 /// Return whether a provider diagnostic contains an explicit non-retryable

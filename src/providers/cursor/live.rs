@@ -12145,7 +12145,8 @@ async fn process_interaction_update(
                 .map(str::to_owned);
             if let Some(args_text) = streamed.as_deref() {
                 merge_partial_args_json(&mut mapped, args_text);
-                logical_tools_waiting.mark_partial_consumed(&started.call_id, &started.model_call_id);
+                logical_tools_waiting
+                    .mark_partial_consumed(&started.call_id, &started.model_call_id);
             }
             let provider = mcp_provider_identifier(&started);
             if let Some(emit_name) =
@@ -12897,10 +12898,7 @@ async fn publish_exposed_tools(
     // Code locally. End this BiDi run so the next Anthropic turn starts fresh
     // with tool_result history — including mixed batches that still have native
     // Read/Bash collecting (those execs are control_closed on driver teardown).
-    if client_only {
-        return false;
-    }
-    true
+    !client_only
 }
 
 /// Drain buffered XML `<tool_use>` on turn/stream end and expose Claude-local
@@ -13771,7 +13769,9 @@ fn client_only_handoff_deadline(
     {
         let cap = tokio::time::Instant::from_std(since + CLIENT_ONLY_PARTIAL_MAX_WAIT);
         if tokio::time::Instant::now() < cap {
-            return Some(base.max((tokio::time::Instant::now() + CLIENT_ONLY_HANDOFF_QUIET).min(cap)));
+            return Some(
+                base.max((tokio::time::Instant::now() + CLIENT_ONLY_HANDOFF_QUIET).min(cap)),
+            );
         }
     }
     Some(base)
@@ -31594,7 +31594,8 @@ mod tests {
         logical.remember_partial_args("mcp-second", "model-2", r#","b":1}"#);
         assert!(logical.has_unconsumed_partial_args());
 
-        state.collecting_since = Some(Instant::now() - CLIENT_ONLY_PARTIAL_MAX_WAIT - Duration::from_millis(50));
+        state.collecting_since =
+            Some(Instant::now() - CLIENT_ONLY_PARTIAL_MAX_WAIT - Duration::from_millis(50));
         let expired_base = tokio::time::Instant::now() - Duration::from_millis(10);
         state.collect_deadline = Some(expired_base);
         assert_eq!(

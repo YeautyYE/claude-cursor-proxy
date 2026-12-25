@@ -370,7 +370,10 @@ mod tests {
             FALLBACK_LABEL
         );
         assert_eq!(
-            label("Read", serde_json::json!({"file_path": "dir\\sub\\file.rs"})),
+            label(
+                "Read",
+                serde_json::json!({"file_path": "dir\\sub\\file.rs"})
+            ),
             "Reading file.rs"
         );
         assert_eq!(
@@ -379,10 +382,7 @@ mod tests {
         );
         assert_eq!(label("", serde_json::json!({})), FALLBACK_LABEL);
         assert_eq!(
-            label(
-                "Write",
-                serde_json::json!({"file_path": "a\nb\rc.rs"})
-            ),
+            label("Write", serde_json::json!({"file_path": "a\nb\rc.rs"})),
             "Writing a b c.rs"
         );
         let long_utf8 = "中".repeat(40);
@@ -394,7 +394,10 @@ mod tests {
         let long_tool = format!("mcp__{}", "x".repeat(40));
         assert_eq!(
             label(&long_tool, serde_json::json!({})),
-            format!("Running {}…", long_tool.chars().take(32).collect::<String>())
+            format!(
+                "Running {}…",
+                long_tool.chars().take(32).collect::<String>()
+            )
         );
         assert_eq!(
             agent_summary_label(&request(vec![message(

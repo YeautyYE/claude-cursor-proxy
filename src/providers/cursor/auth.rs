@@ -327,11 +327,8 @@ impl<S: AuthStorage<StoredCursorAuth>> CursorTokenStore<S> {
         {
             return Ok(Some(enrich(current, self.auth_path())));
         }
-        let refresh_token = resolve_next_refresh_token(
-            &refreshed,
-            auth.refresh_token.as_deref(),
-            has_api_key,
-        );
+        let refresh_token =
+            resolve_next_refresh_token(&refreshed, auth.refresh_token.as_deref(), has_api_key);
         let next = StoredCursorAuth {
             access_token: refreshed.access_token,
             refresh_token,
@@ -2445,12 +2442,18 @@ fn cached_env_api_key_auth(
     {
         if let Some(failed_tok) = failed {
             if cached.access_token != failed_tok {
-                return (Some(enrich(cached.clone(), "environment".to_string())), None);
+                return (
+                    Some(enrich(cached.clone(), "environment".to_string())),
+                    None,
+                );
             }
         } else if token_expiry_ms(&cached.access_token)
             .is_none_or(|exp| exp > now_ms() + REFRESH_EXPIRY_SKEW_MS)
         {
-            return (Some(enrich(cached.clone(), "environment".to_string())), None);
+            return (
+                Some(enrich(cached.clone(), "environment".to_string())),
+                None,
+            );
         }
         (None, cached.refresh_token.clone())
     } else {
@@ -3108,14 +3111,22 @@ mod tests {
         let seen = requests.lock().unwrap();
         assert_eq!(seen.len(), 6);
         assert!(seen[0].starts_with("POST /auth/exchange_user_api_key "));
-        assert!(seen[0].to_ascii_lowercase().contains("authorization: bearer crsr_key_200"));
+        assert!(
+            seen[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer crsr_key_200")
+        );
     }
 
     #[test]
     fn refresh_or_exchange_semantics() {
         let _test_lock = TEST_ENV_MUTEX.lock().unwrap();
         assert!(refresh_or_exchange(None, None).unwrap().is_none());
-        assert!(refresh_or_exchange(Some("  "), Some("  ")).unwrap().is_none());
+        assert!(
+            refresh_or_exchange(Some("  "), Some("  "))
+                .unwrap()
+                .is_none()
+        );
 
         let access_jwt = test_jwt(
             4_102_444_800,
@@ -3145,9 +3156,17 @@ mod tests {
             let seen = requests.lock().unwrap();
             if let Some(tok) = refresh {
                 assert!(seen[0].starts_with("POST /auth/refresh "));
-                assert!(seen[0].to_ascii_lowercase().contains(&format!("authorization: bearer {tok}")));
+                assert!(
+                    seen[0]
+                        .to_ascii_lowercase()
+                        .contains(&format!("authorization: bearer {tok}"))
+                );
                 assert!(seen[1].starts_with("POST /auth/exchange_user_api_key "));
-                assert!(seen[1].to_ascii_lowercase().contains("authorization: bearer crsr_healing_key"));
+                assert!(
+                    seen[1]
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer crsr_healing_key")
+                );
             } else {
                 assert!(seen[0].starts_with("POST /auth/exchange_user_api_key "));
             }
