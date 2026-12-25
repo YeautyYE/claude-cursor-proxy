@@ -1548,6 +1548,88 @@ fn compact_agent_id(body: &MessagesRequest, ctx: &RequestContext) -> String {
     format!("ccp-compact-{:016x}", live_request_fingerprint(&payload))
 }
 
+/// The Claude lane a compaction request summarizes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactedLane {
+    agent_id: Option<String>,
+    parent_agent_id: Option<String>,
+}
+
+impl CompactedLane {
+    fn identity<'a>(
+        &'a self,
+        session_id: Option<&'a str>,
+        account_key: &'a str,
+    ) -> Option<LiveRunIdentity<'a>> {
+        let session_id = session_id.filter(|id| !id.is_empty())?;
+        Some(LiveRunIdentity {
+            session_id,
+            agent_id: self.agent_id.as_deref(),
+            parent_agent_id: self.parent_agent_id.as_deref(),
+            account_key: Some(account_key),
+        })
+    }
+}
+
+/// Move a compaction request onto its own lane and return the lane it
+/// summarizes.
+///
+/// Context compaction is a distinct operation on the same Claude session.
+/// Keep the session for Cursor's long-lived transport, but isolate
+/// registry/checkpoint/bridge state with a stable lane identity so retries
+/// never collide with the preceding turn.
+fn isolate_compaction_lane(body: &MessagesRequest, ctx: &mut RequestContext) -> CompactedLane {
+    let compacted = CompactedLane {
+        agent_id: claude_agent_id(ctx).map(str::to_string),
+        parent_agent_id: ctx
+            .claude_code
+            .parent_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+    };
+    ctx.claude_code.agent_id = Some(compact_agent_id(body, ctx));
+    ctx.claude_code.parent_agent_id = None;
+    compacted
+}
+
+/// Release the lane a compaction request is about to summarize.
+///
+/// Claude Code compacts between turns and continues from the compacted
+/// history, so:
+/// - a run parked on that lane waiting for tool_results would block the first
+///   post-compaction turn until the tool wait expires
+///   (`CCP_CURSOR_TOOL_TTL_SECS`, default 30 min);
+/// - the lane's checkpoint would make that turn a `delta_only` continuation of
+///   the pre-compaction Cursor conversation, so the context never shrinks.
+///
+/// Cancel a parked run (a run still generating is left to the normal queue),
+/// drop any buffered bridge pause, and reset the checkpoint so the next turn
+/// replays its history into a fresh Cursor conversation. If the compaction
+/// itself fails and the client continues with the full history, that turn is
+/// a full replay rather than a resume of the cancelled run.
+fn release_lane_for_compaction(lane: LiveRunIdentity<'_>, req_id: &str) {
+    let registry_agent_id = account_scoped_agent_id(lane.account_key, lane.agent_id);
+    let cancelled_run =
+        LiveRunRegistry::cancel_parked_only(lane.session_id, registry_agent_id.as_deref());
+    let key = live_run_key_for(lane);
+    BridgeRegistry::remove(&key);
+    conversation::reset(&key);
+    create_logger("cursor").info(
+        "compaction_released_lane",
+        Some(serde_json::Map::from_iter([
+            ("reqId".into(), serde_json::json!(req_id)),
+            ("sessionId".into(), serde_json::json!(lane.session_id)),
+            ("agentId".into(), serde_json::json!(lane.agent_id)),
+            (
+                "cancelledParkedRun".into(),
+                serde_json::json!(cancelled_run),
+            ),
+        ])),
+    );
+}
+
 fn live_path_skip_reason(
     _want_stream: bool,
     has_session: bool,
@@ -9248,15 +9330,7 @@ impl Provider for CursorProvider {
             ctx.client_request_id.as_deref(),
             ctx.stainless_helper.as_deref(),
         );
-        if xai_compact {
-            // Context compaction is a distinct operation on the same Claude
-            // session.  Keep the session for Cursor's long-lived transport,
-            // but isolate registry/checkpoint/bridge state with a stable lane
-            // identity so retries never collide with the preceding turn.
-            let compact_id = compact_agent_id(&body, &ctx);
-            ctx.claude_code.agent_id = Some(compact_id);
-            ctx.claude_code.parent_agent_id = None;
-        }
+        let compacted_lane = xai_compact.then(|| isolate_compaction_lane(&body, &mut ctx));
         let requested_model = body.model.as_deref().unwrap_or("cursor");
         let wire_model = anthropic_wire_model(requested_model);
         let effort = match crate::providers::translate_shared::read_effort(&body) {
@@ -9534,6 +9608,11 @@ impl Provider for CursorProvider {
         // behind the prior turn and emit heartbeats.  Only a current
         // tool_result needs the exact bounded resume probe.
         let skip_resume_probe = fresh_stream_can_skip_resume_probe(want_stream, has_tool_results);
+        if let Some(lane) = compacted_lane.as_ref()
+            && let Some(identity) = lane.identity(ctx.session_id.as_deref(), &account_key)
+        {
+            release_lane_for_compaction(identity, &ctx.req_id);
+        }
         if !xai_compact && let Some(session_id) = ctx.session_id.as_deref() {
             // Registry keys must include the selected account. Claude Code
             // reuses a session/agent id across account switches; using the
@@ -10758,6 +10837,175 @@ pub(crate) static CURSOR_CLI: CursorCli = CursorCli;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolate_compaction_lane_returns_the_lane_it_replaces() {
+        let body = hello_body();
+        let mut ctx = compact_test_context(None);
+        ctx.claude_code.agent_id = Some("  nested-agent ".into());
+        ctx.claude_code.parent_agent_id = Some("parent-agent".into());
+        let normal_agent = account_scoped_agent_id(Some("acct"), claude_agent_id(&ctx));
+        let normal_key = live_run_key_for(live_run_identity_with_account(
+            "compact-test-session",
+            &ctx,
+            Some("acct"),
+        ));
+
+        let lane = isolate_compaction_lane(&body, &mut ctx);
+
+        assert_eq!(lane.agent_id.as_deref(), Some("nested-agent"));
+        assert_eq!(lane.parent_agent_id.as_deref(), Some("parent-agent"));
+        assert!(
+            ctx.claude_code
+                .agent_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("ccp-compact-"))
+        );
+        assert_eq!(ctx.claude_code.parent_agent_id, None);
+        // The released lane is keyed exactly like the turn that used it.
+        let identity = lane
+            .identity(ctx.session_id.as_deref(), "acct")
+            .expect("session");
+        assert_eq!(live_run_key_for(identity), normal_key);
+        assert_eq!(
+            account_scoped_agent_id(identity.account_key, identity.agent_id),
+            normal_agent
+        );
+
+        let mut main_ctx = compact_test_context(None);
+        main_ctx.claude_code.agent_id = Some("   ".into());
+        let main_lane = isolate_compaction_lane(&body, &mut main_ctx);
+        assert_eq!(main_lane.agent_id, None);
+        assert_eq!(main_lane.parent_agent_id, None);
+        assert!(main_lane.identity(Some(""), "acct").is_none());
+        assert!(main_lane.identity(None, "acct").is_none());
+    }
+
+    #[test]
+    fn compaction_releases_parked_run_bridge_and_checkpoint_of_compacted_lane() {
+        let _ledger = crate::providers::cursor::operation_ledger::OPERATION_LEDGER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _registry = crate::providers::cursor::live::lock_live_registry_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let _restore =
+            crate::providers::cursor::operation_ledger::test_operation_dir_guard(dir.path());
+        let session = format!("compaction-release-{}", uuid::Uuid::new_v4());
+        let account = "acct-compaction-test";
+        let main = LiveRunIdentity {
+            session_id: &session,
+            agent_id: None,
+            parent_agent_id: None,
+            account_key: Some(account),
+        };
+        let nested = LiveRunIdentity {
+            agent_id: Some("nested-agent"),
+            ..main
+        };
+        let main_agent = account_scoped_agent_id(Some(account), None);
+        let nested_agent = account_scoped_agent_id(Some(account), Some("nested-agent"));
+        let parked = crate::providers::cursor::live::insert_live_run_for_test(
+            &session,
+            main_agent.as_deref(),
+            "parked-main",
+            0x5eed,
+            true,
+        );
+        let nested_run = crate::providers::cursor::live::insert_live_run_for_test(
+            &session,
+            nested_agent.as_deref(),
+            "nested-run",
+            0x7e57,
+            true,
+        );
+        let main_key = live_run_key_for(main);
+        let nested_key = live_run_key_for(nested);
+        conversation::save_checkpoint(&main_key, vec![0x08, 0x01]);
+        conversation::save_checkpoint(&nested_key, vec![0x08, 0x01]);
+        BridgeRegistry::insert(crate::providers::cursor::tool_bridge::CursorBridgeState {
+            session_id: main_key.clone(),
+            message_id: "msg-parked".into(),
+            model: "test-model".into(),
+            pending_tool: None,
+            remaining_events: Vec::new(),
+            event_cursor: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            allowed_tool_names: None,
+            xml_parser: crate::providers::cursor::tool_use_xml::CursorToolUseXmlParser::new(None),
+        });
+        let before = conversation::continuation_for(Some(&main_key));
+        assert!(before.has_checkpoint);
+
+        release_lane_for_compaction(main, "req-compaction-test");
+
+        // The parked run no longer blocks the post-compaction turn.
+        assert!(parked.is_cancel_requested());
+        assert!(matches!(
+            LiveRunRegistry::probe_run(&session, main_agent.as_deref()),
+            LiveRunProbe::Free
+        ));
+        assert!(BridgeRegistry::get(&main_key).is_none());
+        // The cancelled operation is recorded as ambiguous, but a different
+        // (post-compaction) operation can still claim the lane.
+        assert!(matches!(
+            crate::providers::cursor::operation_ledger::admit(&main_key, 0x5eed),
+            crate::providers::cursor::operation_ledger::OperationAdmission::Ambiguous(_)
+        ));
+        let mut next = LiveRunRegistry::reserve_run(&session, main_agent.as_deref())
+            .expect("post-compaction turn can reserve the lane");
+        next.set_operation_fingerprint(0xfeed);
+        assert_eq!(
+            next.begin_durable_operation(),
+            crate::providers::cursor::operation_ledger::OperationAdmission::Allowed
+        );
+        drop(next);
+        // The next turn replays the compacted history into a new conversation.
+        let after = conversation::continuation_for(Some(&main_key));
+        assert!(!after.has_checkpoint);
+        assert_ne!(after.conversation_id, before.conversation_id);
+        // Other lanes of the same session are left alone.
+        assert!(!nested_run.is_cancel_requested());
+        assert!(conversation::continuation_for(Some(&nested_key)).has_checkpoint);
+
+        LiveRunRegistry::cancel_run(&session, main_agent.as_deref());
+        LiveRunRegistry::cancel_run(&session, nested_agent.as_deref());
+        conversation::reset(&nested_key);
+    }
+
+    #[test]
+    fn compaction_leaves_a_generating_run_to_the_normal_queue() {
+        let _registry = crate::providers::cursor::live::lock_live_registry_for_test();
+        let session = format!("compaction-generating-{}", uuid::Uuid::new_v4());
+        let account = "acct-compaction-test";
+        let main = LiveRunIdentity {
+            session_id: &session,
+            agent_id: None,
+            parent_agent_id: None,
+            account_key: Some(account),
+        };
+        let main_agent = account_scoped_agent_id(Some(account), None);
+        let generating = crate::providers::cursor::live::insert_live_run_for_test(
+            &session,
+            main_agent.as_deref(),
+            "generating-main",
+            0,
+            false,
+        );
+        let main_key = live_run_key_for(main);
+        conversation::save_checkpoint(&main_key, vec![0x08, 0x01]);
+
+        release_lane_for_compaction(main, "req-compaction-generating");
+
+        assert!(!generating.is_cancel_requested());
+        assert!(matches!(
+            LiveRunRegistry::probe_run(&session, main_agent.as_deref()),
+            LiveRunProbe::Occupied
+        ));
+        assert!(!conversation::continuation_for(Some(&main_key)).has_checkpoint);
+
+        LiveRunRegistry::cancel_run(&session, main_agent.as_deref());
+    }
 
     #[test]
     fn auth_selection_timeout_is_bounded() {
